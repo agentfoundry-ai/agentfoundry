@@ -211,6 +211,101 @@ def check_tools(tool_names: list[str], source: str, fname: str) -> list[Finding]
     return findings
 
 
+TOOL_RESULT_CHAR_BUDGET = 2000
+_CONTEXT_NAMES = {"context", "ctx", "prompt_context", "tool_context", "context_window"}
+_CAP_CALLS = ("truncate", "cap", "limit", "shorten", "clip")
+
+
+def _is_capped(node: ast.AST) -> bool:
+    """True when `node` visibly bounds its size: a slice with an upper
+    bound (``result[:2000]``) or a truncation-style helper call."""
+    if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
+        return node.slice.upper is not None
+    if isinstance(node, ast.Call):
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+        return any(name.lower().startswith(cap) for cap in _CAP_CALLS)
+    return False
+
+
+def _target_names(node: ast.AST) -> list[str]:
+    if isinstance(node, ast.Name):
+        return [node.id]
+    if isinstance(node, ast.Attribute):
+        return [node.attr]
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return [name for elt in node.elts for name in _target_names(elt)]
+    return []
+
+
+def check_tool_results(source: str, fname: str) -> list[Finding]:
+    """Flag tool/function results flowing into context with no size cap.
+
+    A result assigned to a context variable (or appended to the message
+    list as tool content) without a slice/truncation helper can consume
+    the whole context budget; a literal over the 2,000-char budget
+    assigned the same way, or returned from a ``@tool`` function, is
+    already known to be over budget.
+    """
+    findings = []
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return findings
+
+    def flag(lineno: int, detail: str, waste: int) -> None:
+        findings.append(Finding(
+            severity="medium", category="tools",
+            title="Unbounded tool result",
+            detail=detail,
+            file=fname, line=lineno,
+            estimated_waste_tokens=waste,
+            suggestion="Cap tool results before they enter context, e.g. result[:2000] or a truncate helper, and summarise anything longer.",
+        ))
+
+    for node in ast.walk(tree):
+        # context = some_tool(...) / context = "x" * 3000-style literal
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names = [n for t in targets for n in _target_names(t)]
+            if not any(n.lower() in _CONTEXT_NAMES for n in names) or node.value is None:
+                continue
+            value = node.value
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                if len(value.value) > TOOL_RESULT_CHAR_BUDGET:
+                    flag(node.lineno,
+                         f"A {len(value.value):,}-char string is assigned to context, over the {TOOL_RESULT_CHAR_BUDGET:,}-char tool-result budget.",
+                         max(0, estimate_tokens(value.value) - TOOL_RESULT_CHAR_BUDGET // 4))
+            elif isinstance(value, ast.Call) and not _is_capped(value):
+                flag(node.lineno,
+                     "A function/tool result is assigned to context with no size cap; a large return value can consume the entire context budget.",
+                     TOOL_RESULT_CHAR_BUDGET // 4)
+        # messages.append({"role": "tool", "content": result}) uncapped
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                and node.func.attr == "append" and node.args:
+            arg = node.args[0]
+            if isinstance(arg, ast.Dict):
+                for key, val in zip(arg.keys, arg.values):
+                    if isinstance(key, ast.Constant) and key.value == "content" \
+                            and isinstance(val, (ast.Call, ast.Name)) and not _is_capped(val):
+                        flag(node.lineno,
+                             "Tool content is appended to the message list with no size cap; a large result can consume the entire context budget.",
+                             TOOL_RESULT_CHAR_BUDGET // 4)
+        # @tool def f(): return "<over-budget literal>"
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            decorators = {getattr(d, "id", getattr(d, "attr", "")) for d in node.decorator_list}
+            if not decorators & {"tool", "function_tool"}:
+                continue
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Return) and isinstance(sub.value, ast.Constant) \
+                        and isinstance(sub.value.value, str) \
+                        and len(sub.value.value) > TOOL_RESULT_CHAR_BUDGET:
+                    flag(sub.lineno,
+                         f"Tool '{node.name}' returns a {len(sub.value.value):,}-char string, over the {TOOL_RESULT_CHAR_BUDGET:,}-char tool-result budget.",
+                         max(0, estimate_tokens(sub.value.value) - TOOL_RESULT_CHAR_BUDGET // 4))
+    return findings
+
+
 def check_missing_cme(source: str, fname: str) -> list[Finding]:
     findings = []
     if 'agentfoundry' not in source and 'cme' not in source.lower():
@@ -323,6 +418,7 @@ def audit_path(path: Path, trace: bool = False) -> AuditResult:
         all_findings += check_system_prompt(strings, fname)
         all_findings += check_history(source, fname)
         all_findings += check_tools(tools, source, fname)
+        all_findings += check_tool_results(source, fname)
         all_findings += check_missing_cme(source, fname)
 
         total_tokens += sum(estimate_tokens(s) for _, s in strings)
