@@ -85,8 +85,16 @@ def audit(path: str, trace: str | None, fmt: str):
     console.print()
 
     if not result.findings:
-        console.print(Panel("[green]✓ No issues found.[/green] Your agent context looks well-structured.",
-                            border_style="green"))
+        console.print(Panel(
+            "[green]✓ No issues found in source code.[/green]\n\n"
+            "[dim]Static analysis only reads Python string literals and known variable patterns.\n"
+            "If your system prompt lives in a config file, database, or env var, it won't appear here.\n\n"
+            "[bold]For a real analysis, capture a runtime trace:[/bold]\n"
+            "  1. Add a one-line trace wrapper around your LLM call (see agentfoundry.me/quickstart)\n"
+            "  2. Run: [bold cyan]agentfoundry audit . --trace your-trace.jsonl[/bold cyan]\n\n"
+            "Runtime traces show actual token counts, real system prompt size, and conversation history.[/dim]",
+            border_style="dim"
+        ))
         return
 
     # Group by severity
@@ -111,6 +119,66 @@ def audit(path: str, trace: str | None, fmt: str):
     console.print()
     console.print("Run [bold]agentfoundry optimize[/bold] [dim]<path> --dry-run[/dim] to see proposed changes.")
     console.print()
+
+
+@main.command(name="trace-helper")
+@click.option("--framework", default="generic", type=click.Choice(["generic","langchain","anthropic","openai","custom"]),
+              help="Framework your agent uses.")
+def trace_helper(framework: str):
+    """
+    Print a copy-paste trace wrapper for capturing runtime LLM calls.
+
+    Run this, copy the output into your agent code, then:
+      agentfoundry audit . --trace sam-ai-trace.jsonl
+
+    This gives real token counts, real system prompt size, and real history —
+    not estimates from static analysis.
+    """
+    _print_header()
+    console.print("[bold]Copy this into your agent code:[/bold]\n")
+
+    generic = '''\
+import json, time
+
+def _af_trace(messages, system="", tools=None, **kwargs):
+    """AgentFoundry trace wrapper — captures one LLM call."""
+    with open("agentfoundry-trace.jsonl", "a") as _f:
+        _f.write(json.dumps({
+            "ts": time.time(),
+            "system": system,
+            "messages": messages,
+            "tools": tools or [],
+        }) + "\\n")
+
+# ── Wrap your existing LLM call ──────────────────────────────────────────────
+# BEFORE (example):
+#   response = client.messages.create(system=SYSTEM, messages=history, ...)
+#
+# AFTER:
+#   _af_trace(history, system=SYSTEM)
+#   response = client.messages.create(system=SYSTEM, messages=history, ...)
+# ─────────────────────────────────────────────────────────────────────────────
+# Then run:  agentfoundry audit . --trace agentfoundry-trace.jsonl
+'''
+
+    langchain = '''\
+# Add this callback to your LangChain LLM or chain:
+from langchain.callbacks.base import BaseCallbackHandler
+import json, time
+
+class AFTraceCallback(BaseCallbackHandler):
+    def on_llm_start(self, serialized, prompts, **kwargs):
+        with open("agentfoundry-trace.jsonl", "a") as f:
+            f.write(json.dumps({"ts": time.time(), "system": prompts[0] if prompts else "", "messages": []}) + "\\n")
+
+# Then:  llm = ChatOpenAI(callbacks=[AFTraceCallback()])
+# Then:  agentfoundry audit . --trace agentfoundry-trace.jsonl
+'''
+
+    snippets = {"generic": generic, "langchain": langchain, "anthropic": generic, "openai": generic, "custom": generic}
+    console.print(snippets.get(framework, generic))
+    console.print("[dim]After capturing a trace run:[/dim]")
+    console.print("  [bold cyan]agentfoundry audit . --trace agentfoundry-trace.jsonl[/bold cyan]\n")
 
 
 @main.command()
