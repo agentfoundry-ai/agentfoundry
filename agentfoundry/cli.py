@@ -48,7 +48,9 @@ def main():
 @click.option("--trace", type=click.Path(exists=True), default=None,
               help="Path to a JSONL runtime trace file instead of source code.")
 @click.option("--format", "fmt", type=click.Choice(["text", "json"]), default="text")
-def audit(path: str, trace: str | None, fmt: str):
+@click.option("--output", "output", type=click.Path(dir_okay=False), default=None,
+              help="Write the JSON report to this file instead of stdout.")
+def audit(path: str, trace: str | None, fmt: str, output: str | None):
     """
     Audit an agent's context usage.
 
@@ -66,16 +68,21 @@ def audit(path: str, trace: str | None, fmt: str):
     with console.status(f"[dim]Analyzing {target}...[/dim]"):
         result = audit_path(target, trace=bool(trace))
 
-    if fmt == "json":
+    if fmt == "json" or output:
         import json
         import dataclasses
-        click.echo(json.dumps({
+        report = json.dumps({
             "framework": result.framework,
             "agent_file": result.agent_file,
             "total_estimated_tokens": result.total_estimated_tokens,
             "stats": result.stats,
             "findings": [dataclasses.asdict(f) for f in result.findings],
-        }, indent=2))
+        }, indent=2)
+        if output:
+            Path(output).write_text(report + "\n", encoding="utf-8")
+            click.echo(f"Report saved to {output}")
+        else:
+            click.echo(report)
         return
 
     # ── Text output ──
