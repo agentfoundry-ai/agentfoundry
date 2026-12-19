@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentfoundry-cme"
-version = "0.1.1"
+version = "0.1.2"
 description = "Open-source context, memory and cost-control infrastructure for AI agents"
 readme = "README.md"
 license = { text = "Apache-2.0" }

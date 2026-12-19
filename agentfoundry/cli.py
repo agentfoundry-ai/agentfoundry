@@ -82,6 +82,23 @@ def audit(path: str, trace: str | None, fmt: str):
     console.print(f"[bold]Framework:[/bold] [cyan]{result.framework}[/cyan]  "
                   f"[bold]File:[/bold] [dim]{result.agent_file}[/dim]  "
                   f"[bold]~Tokens:[/bold] [yellow]{result.total_estimated_tokens:,}[/yellow]")
+
+    # Context Bloat Score — the headline metric
+    score = result.context_bloat_score
+    score_color = "green" if score < 20 else "yellow" if score < 50 else "red"
+    score_label = "Clean" if score < 20 else "Moderate bloat" if score < 50 else "Severe bloat"
+    waste = result.stats.get("total_waste_tokens", 0)
+    console.print()
+    console.print(Panel(
+        f"[bold {score_color}]Context Bloat Score: {score}/100[/bold {score_color}]  [{score_color}]{score_label}[/{score_color}]\n\n"
+        + (f"[dim]Estimated excess context: ~[bold]{waste:,}[/bold] tokens/call[/dim]\n"
+           if waste else "")
+        + (f"[dim]Bloat breakdown: "
+           + ", ".join(f"{bt}: {tok:,} tok" for bt, tok in result.stats.get("bloat_breakdown", {}).items())
+           + "[/dim]" if result.stats.get("bloat_breakdown") else ""),
+        title="[bold]Context Bloat Diagnosis[/bold]",
+        border_style=score_color,
+    ))
     console.print()
 
     if not result.findings:
@@ -109,7 +126,9 @@ def audit(path: str, trace: str | None, fmt: str):
             waste = f" [dim](~{f.estimated_waste_tokens:,} tok waste)[/dim]" if f.estimated_waste_tokens else ""
             console.print(f"  [{color}]{icon}[/{color}] [bold]{f.title}[/bold]{loc}{waste}")
             console.print(f"     [dim]{f.detail}[/dim]")
-            if f.suggestion:
+            if f.prune_action:
+                console.print(f"     [cyan]✂ Prune:[/cyan] [dim]{f.prune_action}[/dim]")
+            elif f.suggestion:
                 console.print(f"     [green]→[/green] [dim]{f.suggestion}[/dim]")
             console.print()
 

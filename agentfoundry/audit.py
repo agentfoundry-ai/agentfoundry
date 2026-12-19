@@ -21,6 +21,15 @@ from typing import Any
 from agentfoundry._tokenizer import estimate_tokens
 
 
+BLOAT_TYPES = {
+    'prompt':  'Prompt Bloat',
+    'history': 'History Bloat',
+    'tools':   'Tool Schema Bloat',
+    'rag':     'RAG / Retrieval Bloat',
+    'cache':   'Cache Prefix Drift',
+    'dead':    'Dead Context',
+}
+
 @dataclass
 class Finding:
     severity: str          # "high" | "medium" | "low"
@@ -31,6 +40,24 @@ class Finding:
     line: int = 0
     estimated_waste_tokens: int = 0
     suggestion: str = ""
+    bloat_type: str = ""   # one of BLOAT_TYPES keys
+    prune_action: str = "" # concrete trimming step
+
+
+def bloat_score(findings: list['Finding'], total_tokens: int, budget: int = 16000) -> int:
+    """
+    Context Bloat Score: 0 (clean) to 100 (severely bloated).
+    Combines token over-budget ratio and finding severity.
+    Like a credit score — lower is better.
+    """
+    waste = sum(f.estimated_waste_tokens for f in findings)
+    high_count = sum(1 for f in findings if f.severity == 'high')
+    med_count  = sum(1 for f in findings if f.severity == 'medium')
+    # Score components
+    token_ratio = min(1.0, waste / max(budget, 1))
+    severity_score = min(1.0, (high_count * 0.25 + med_count * 0.1))
+    raw = (token_ratio * 70 + severity_score * 30)
+    return min(100, round(raw))
 
 
 @dataclass
@@ -40,6 +67,7 @@ class AuditResult:
     findings: list[Finding]
     stats: dict[str, Any]
     total_estimated_tokens: int
+    context_bloat_score: int = 0   # 0=clean, 100=severely bloated
 
 
 # ── Framework detection ────────────────────────────────────────────────────────
@@ -135,30 +163,36 @@ def check_system_prompt(strings: list[tuple[int, str]], fname: str) -> list[Find
         if tokens > 4000:
             findings.append(Finding(
                 severity="high", category="system_prompt",
-                title="Oversized system prompt",
-                detail=f"System prompt is ~{tokens:,} tokens. Prompts over 4,000 tokens significantly increase baseline cost on every call.",
+                title="[PROMPT BLOAT] Oversized system prompt",
+                detail=f"System prompt is ~{tokens:,} tokens — {tokens//2000}x over recommended. This is Prompt Bloat: static instructions loaded on every single call, multiplying your LLM bill.",
                 file=fname, line=lineno,
                 estimated_waste_tokens=max(0, tokens - 2000),
                 suggestion="Compress to under 2,000 tokens. Move stable domain knowledge to L1. Use Skillify for RAG-based retrieval of less-frequent rules.",
+                bloat_type="prompt",
+                prune_action=f"Trim system prompt from {tokens:,} → 2,000 tokens. Saves ~{max(0,tokens-2000):,} tokens per call.",
             ))
         elif tokens > 2000:
             findings.append(Finding(
                 severity="medium", category="system_prompt",
-                title="Large system prompt",
-                detail=f"System prompt is ~{tokens:,} tokens. Consider whether all instructions are needed on every turn.",
+                title="[PROMPT BLOAT] Large system prompt",
+                detail=f"System prompt is ~{tokens:,} tokens. Some instructions may not be needed on every turn.",
                 file=fname, line=lineno,
                 estimated_waste_tokens=max(0, tokens - 1500),
-                suggestion="Move static domain knowledge (product catalogues, regulations) to L1 cached knowledge and retrieve selectively.",
+                suggestion="Move static domain knowledge to L1 cached knowledge and retrieve selectively.",
+                bloat_type="prompt",
+                prune_action=f"Move seldom-used rules to Skillify (L4 retrieval). Target: <1,500 tokens in system prompt.",
             ))
         # Check for timestamps (cache-busting)
         if re.search(r'\{.*(?:date|time|now|today).*\}|datetime\.now|time\.time\(\)', s, re.I):
             findings.append(Finding(
                 severity="medium", category="cache",
-                title="Dynamic timestamp in system prompt",
+                title="[CACHE PREFIX DRIFT] Dynamic timestamp in system prompt",
                 detail="Timestamps in the system prompt invalidate the KV cache prefix on every call. You pay cache-write rates every turn instead of cheap cache-read rates.",
                 file=fname, line=lineno,
                 estimated_waste_tokens=0,
                 suggestion="Move the timestamp to L2 (active task context) so the stable L0/L1 prefix stays cacheable.",
+                bloat_type="cache",
+                prune_action="Move `{today}` / `datetime.now()` to the user message or L2 task context. Keep L0/L1 fully static.",
             ))
     return findings
 
@@ -168,8 +202,8 @@ def check_history(source: str, fname: str) -> list[Finding]:
     # Pattern: messages/history passed without truncation
     unbounded_patterns = [
         (r'messages\s*=\s*(?:self\.)?(?:messages|history|chat_history)\b(?!\[)',
-         "Unbounded message history",
-         "Passing the full message list without a cap loads all history every call. At 50+ turns this can consume thousands of tokens of your context budget."),
+         "[HISTORY BLOAT] Unbounded message history",
+         "Passing the full message list without a cap is History Bloat: context grows unbounded. At 50+ turns this can exceed your entire token budget."),
         (r'chat_history\.messages\b(?!\[)',
          "Unbounded chat history",
          "chat_history.messages without a slice passes all previous turns to the model."),
@@ -183,6 +217,8 @@ def check_history(source: str, fname: str) -> list[Finding]:
                 file=fname, line=lineno,
                 estimated_waste_tokens=4000,
                 suggestion="Cap history with [-20:] or use CME's compaction (compact_at_percent=70). Set history.recent_token_budget=2000 in your context policy.",
+                bloat_type="history",
+                prune_action="Apply sliding window: keep last 20 turns. Summarise older turns via CME compaction. Saves 3,000–8,000 tokens per call in long sessions.",
             ))
     return findings
 
@@ -192,11 +228,13 @@ def check_tools(tool_names: list[str], source: str, fname: str) -> list[Finding]
     if len(tool_names) > 15:
         findings.append(Finding(
             severity="medium", category="tools",
-            title=f"High tool count ({len(tool_names)} tools)",
-            detail=f"Loading {len(tool_names)} tool schemas every call. Each schema adds tokens. Unused tool schemas are pure waste.",
+            title=f"[TOOL SCHEMA BLOAT] {len(tool_names)} tools loaded every call",
+            detail=f"Loading all {len(tool_names)} tool schemas on every call. Each schema ~80–200 tokens. Most tools are never used in a given turn — this is Tool Schema Bloat.",
             file=fname, line=0,
             estimated_waste_tokens=len(tool_names) * 80,
             suggestion="Use selective tool loading: only include tools relevant to the current task. CME's tool budget (max_schema_tokens=500) enforces this automatically.",
+            bloat_type="tools",
+            prune_action=f"Load only 3–5 tools per call based on task type. Saves ~{(len(tool_names)-5)*80:,} tokens/call. Use CME tool router or task-type classification.",
         ))
     # Check for preload_all pattern
     if 'preload_all' in source or 'load_tools()' in source:
@@ -333,10 +371,22 @@ def audit_path(path: Path, trace: bool = False) -> AuditResult:
         "estimated_input_tokens": total_tokens,
     }
 
+    score = bloat_score(all_findings, total_tokens)
+    # Add bloat summary to stats
+    bloat_breakdown = {}
+    for f in all_findings:
+        if f.bloat_type:
+            bt = BLOAT_TYPES.get(f.bloat_type, f.bloat_type)
+            bloat_breakdown[bt] = bloat_breakdown.get(bt, 0) + f.estimated_waste_tokens
+    stats["context_bloat_score"] = score
+    stats["bloat_breakdown"] = bloat_breakdown
+    stats["total_waste_tokens"] = sum(f.estimated_waste_tokens for f in all_findings)
+
     return AuditResult(
         framework=framework,
         agent_file=str(files[0]),
         findings=all_findings,
         stats=stats,
         total_estimated_tokens=total_tokens,
+        context_bloat_score=score,
     )
